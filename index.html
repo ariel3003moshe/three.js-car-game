@@ -1,0 +1,330 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Car Driving Game - 99FM</title>
+    <style>
+        body { margin: 0; overflow: hidden; font-family: Arial, sans-serif; background-color: #000; }
+        #ui { position: absolute; top: 20px; left: 20px; color: white; font-size: 24px; z-index: 100; }
+        #timer { font-size: 48px; font-weight: bold; color: #00ff00; text-shadow: 0 0 10px #00ff00; }
+        #gameMessage { position:absolute; top:50%; left:50%; transform:translate(-50%,-50%); font-size:48px; font-weight:bold; text-align:center; z-index:200; text-shadow:0 0 20px rgba(0,255,0,0.8); display:none; }
+        #gameMessage.win { color:#00ff00; }
+        #gameMessage.lose { color:#ff0000; }
+        #instructions { position:absolute; bottom:20px; left:20px; color:#888; font-size:14px; }
+    </style>
+</head>
+<body>
+    <div id="ui">
+        <div>זמן: <span id="timer">10</span>s</div>
+        <div>מטרה: הגע לנקודה הירוקה</div>
+        <div>מהירות: <span id="speed">0</span></div>
+    </div>
+    <div id="gameMessage"></div>
+    <div id="instructions">שלוחות: W-קדימה | S-אחורה | A-שמאל | D-ימין</div>
+
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <script>
+    // --- Game state ---
+    let scene, camera, renderer;
+    let clock;
+    let car, carBody;
+    let gameActive = true;
+    let gameStarted = false;
+    let timeLeft = 10;
+    let targetReached = false;
+
+    // Car physics (reduced further per request)
+    const carSpeed = 1.0; // slower
+    const carRotationSpeed = 0.06;
+    const carState = {
+        moveForward: false,
+        moveBackward: false,
+        rotateLeft: false,
+        rotateRight: false,
+        position: { x: 0, y: 0.5, z: 0 },
+        rotation: 0,
+        velocity: { x: 0, z: 0 }
+    };
+
+    // Waypoints / roads
+    let target = null;
+    let waypoints = [];
+    let currentWaypoint = 0;
+    let roadSegments = [];
+
+    function init() {
+        scene = new THREE.Scene();
+        scene.background = new THREE.Color(0x87CEEB);
+        scene.fog = new THREE.Fog(0x87CEEB, 100, 1000);
+
+        camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+        camera.position.set(0, 5, 10);
+        camera.lookAt(0, 0, 0);
+
+        renderer = new THREE.WebGLRenderer({ antialias: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.shadowMap.enabled = true;
+        renderer.shadowMap.type = THREE.PCFShadowMap;
+        document.body.appendChild(renderer.domElement);
+
+        const ambientLight = new THREE.AmbientLight(0xffffff, 0.6);
+        scene.add(ambientLight);
+        const directionalLight = new THREE.DirectionalLight(0xffffff, 0.8);
+        directionalLight.position.set(50, 50, 50);
+        directionalLight.castShadow = true;
+        directionalLight.shadow.mapSize.width = 2048;
+        directionalLight.shadow.mapSize.height = 2048;
+        scene.add(directionalLight);
+
+        const groundGeometry = new THREE.PlaneGeometry(200, 200);
+        const groundMaterial = new THREE.MeshLambertMaterial({ color: 0x90EE90 });
+        const ground = new THREE.Mesh(groundGeometry, groundMaterial);
+        ground.rotation.x = -Math.PI / 2;
+        ground.receiveShadow = true;
+        scene.add(ground);
+
+        createCar();
+        generateRandomRoute();
+
+        // clock for time-based movement
+        clock = new THREE.Clock();
+
+        window.addEventListener('keydown', onKeyDown);
+        window.addEventListener('keyup', onKeyUp);
+        window.addEventListener('resize', onWindowResize);
+
+        startTimer();
+        playDrivingSound();
+    }
+
+    function createCar() {
+        const bodyGeometry = new THREE.BoxGeometry(1, 1, 2);
+        const bodyMaterial = new THREE.MeshPhongMaterial({ color: 0xff0000 });
+        carBody = new THREE.Mesh(bodyGeometry, bodyMaterial);
+        carBody.position.set(carState.position.x, carState.position.y, carState.position.z);
+        carBody.castShadow = true;
+        carBody.receiveShadow = true;
+
+        const wheelGeometry = new THREE.CylinderGeometry(0.4, 0.4, 0.3, 16);
+        const wheelMaterial = new THREE.MeshPhongMaterial({ color: 0x333333 });
+
+        car = new THREE.Group();
+        car.add(carBody);
+
+        const wheelPositions = [
+            [-0.5, 0.4, -0.7], [0.5, 0.4, -0.7], [-0.5, 0.4, 0.7], [0.5, 0.4, 0.7]
+        ];
+        wheelPositions.forEach(pos => {
+            const wheel = new THREE.Mesh(wheelGeometry, wheelMaterial);
+            wheel.rotation.z = Math.PI / 2;
+            wheel.position.set(pos[0], pos[1], pos[2]);
+            wheel.castShadow = true;
+            car.add(wheel);
+        });
+        scene.add(car);
+    }
+
+    function generateRandomRoute() {
+        waypoints = [];
+        currentWaypoint = 0;
+        const numWaypoints = Math.floor(Math.random() * 3) + 3;
+        const visited = new Set();
+        for (let i = 0; i < numWaypoints; i++) {
+            let x, z;
+            do {
+                x = (Math.random() - 0.5) * 150;
+                z = (Math.random() - 0.5) * 150;
+            } while (visited.has(Math.round(x / 10) + ',' + Math.round(z / 10)));
+            visited.add(Math.round(x / 10) + ',' + Math.round(z / 10));
+            waypoints.push({ x, z });
+        }
+
+        drawRoads();
+
+        // Build roadSegments for avoidance checks
+        roadSegments = [];
+        const pts = [carState.position, ...waypoints];
+        for (let i = 0; i < pts.length - 1; i++) {
+            const s = pts[i], e = pts[i+1];
+            const d = Math.hypot(e.x - s.x, e.z - s.z);
+            roadSegments.push({ start: { x: s.x, z: s.z }, end: { x: e.x, z: e.z }, length: d });
+        }
+
+        createTargetMarker();
+        addBackgroundObjects();
+    }
+
+    function drawRoads() {
+        const points = [carState.position, ...waypoints];
+        for (let i = 0; i < points.length - 1; i++) {
+            drawRoadBetween(points[i], points[i+1]);
+        }
+    }
+
+    function drawRoadBetween(start, end) {
+        const distance = Math.hypot(end.x - start.x, end.z - start.z);
+        const angle = Math.atan2(end.x - start.x, end.z - start.z);
+        const roadGeometry = new THREE.PlaneGeometry(4, distance);
+        const roadMaterial = new THREE.MeshLambertMaterial({ color: 0x444444 });
+        const road = new THREE.Mesh(roadGeometry, roadMaterial);
+        road.rotation.x = -Math.PI / 2;
+        road.rotation.z = angle;
+        road.position.set((start.x + end.x) / 2, 0.05, (start.z + end.z) / 2);
+        road.receiveShadow = true;
+        scene.add(road);
+    }
+
+    function createTargetMarker() {
+        if (target) scene.remove(target);
+        const t = waypoints[currentWaypoint];
+        const geometry = new THREE.CylinderGeometry(2, 2, 0.2, 32);
+        const material = new THREE.MeshPhongMaterial({ color: 0x00ff00 });
+        target = new THREE.Mesh(geometry, material);
+        target.position.set(t.x, 0.1, t.z);
+        target.castShadow = true;
+        scene.add(target);
+    }
+
+    // Check distance from point to any road segment (returns true if within buffer)
+    function isNearRoad(x, z, buffer = 6) {
+        if (!roadSegments || roadSegments.length === 0) return false;
+        for (let seg of roadSegments) {
+            const x1 = seg.start.x, z1 = seg.start.z, x2 = seg.end.x, z2 = seg.end.z;
+            const A = x - x1, B = z - z1, C = x2 - x1, D = z2 - z1;
+            const dot = A * C + B * D;
+            const len_sq = C * C + D * D;
+            let param = (len_sq !== 0) ? dot / len_sq : -1;
+            let xx, zz;
+            if (param < 0) { xx = x1; zz = z1; }
+            else if (param > 1) { xx = x2; zz = z2; }
+            else { xx = x1 + param * C; zz = z1 + param * D; }
+            const dist = Math.hypot(x - xx, z - zz);
+            if (dist < buffer) return true;
+        }
+        return false;
+    }
+
+    function addBackgroundObjects() {
+        if (window.backgroundGroup) scene.remove(window.backgroundGroup);
+        const group = new THREE.Group();
+        const numTrees = 40, numRocks = 25, tries = 200;
+        for (let i = 0; i < numTrees; i++) {
+            let placed = false, attempt = 0;
+            while (!placed && attempt++ < tries) {
+                const x = (Math.random() - 0.5) * 180;
+                const z = (Math.random() - 0.5) * 180;
+                if (Math.abs(x) < 6 && Math.abs(z) < 6) continue;
+                if (isNearRoad(x, z, 6)) continue;
+                const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.2,0.4,1,8), new THREE.MeshLambertMaterial({ color:0x8b4513 }));
+                trunk.position.set(0,0.5,0); trunk.castShadow = true;
+                const leaves = new THREE.Mesh(new THREE.ConeGeometry(1.2,2,8), new THREE.MeshLambertMaterial({ color:0x228B22 }));
+                leaves.position.set(0,1.6,0); leaves.castShadow = true;
+                const tree = new THREE.Group(); tree.add(trunk); tree.add(leaves); tree.position.set(x,0,z);
+                group.add(tree); placed = true;
+            }
+        }
+        for (let i = 0; i < numRocks; i++) {
+            let placed = false, attempt = 0;
+            while (!placed && attempt++ < tries) {
+                const x = (Math.random() - 0.5) * 180;
+                const z = (Math.random() - 0.5) * 180;
+                if (isNearRoad(x, z, 4)) continue;
+                const rock = new THREE.Mesh(new THREE.DodecahedronGeometry(0.6 + Math.random()*1.4), new THREE.MeshLambertMaterial({ color:0x808080 }));
+                rock.position.set(x, 0.4 + Math.random()*0.4, z);
+                rock.rotation.set(Math.random()*Math.PI, Math.random()*Math.PI, Math.random()*Math.PI);
+                rock.castShadow = true; group.add(rock); placed = true;
+            }
+        }
+        scene.add(group); window.backgroundGroup = group;
+    }
+
+    function startTimer() {
+        const timerInterval = setInterval(() => {
+            if (!gameActive) { clearInterval(timerInterval); return; }
+            timeLeft--; document.getElementById('timer').textContent = timeLeft;
+            if (timeLeft <= 0 && !targetReached) { endGame(false); clearInterval(timerInterval); }
+        }, 1000);
+    }
+
+    function playDrivingSound() {
+        const audio = new Audio('cardriving.wav'); audio.loop = true; audio.volume = 0.5; audio.play().catch(()=>{});
+    }
+
+    function onKeyDown(e) {
+        const key = e.key.toLowerCase();
+        if (key === 'w') carState.moveForward = true;
+        if (key === 's') carState.moveBackward = true;
+        if (key === 'a') carState.rotateLeft = true;
+        if (key === 'd') carState.rotateRight = true;
+        if (!gameStarted && (carState.moveForward || carState.moveBackward)) gameStarted = true;
+    }
+    function onKeyUp(e) { const key = e.key.toLowerCase(); if (key==='w') carState.moveForward=false; if (key==='s') carState.moveBackward=false; if (key==='a') carState.rotateLeft=false; if (key==='d') carState.rotateRight=false; }
+
+    function updateCar(delta) {
+        if (!gameActive) return;
+        const frameScale = delta ? delta * 60 : 1; // approximate per-frame multiplier
+        if (carState.rotateLeft) carState.rotation += carRotationSpeed * frameScale;
+        if (carState.rotateRight) carState.rotation -= carRotationSpeed * frameScale;
+        if (carState.moveForward) {
+            carState.velocity.x = Math.sin(carState.rotation) * carSpeed;
+            carState.velocity.z = Math.cos(carState.rotation) * carSpeed;
+        } else if (carState.moveBackward) {
+            carState.velocity.x = -Math.sin(carState.rotation) * carSpeed;
+            carState.velocity.z = -Math.cos(carState.rotation) * carSpeed;
+        } else {
+            carState.velocity.x *= 0.95;
+            carState.velocity.z *= 0.95;
+        }
+        // apply movement scaled by delta
+        carState.position.x += carState.velocity.x * frameScale;
+        carState.position.z += carState.velocity.z * frameScale;
+        carState.position.x = Math.max(-90, Math.min(90, carState.position.x));
+        carState.position.z = Math.max(-90, Math.min(90, carState.position.z));
+        car.position.copy(carState.position);
+        car.rotation.y = carState.rotation;
+        // update speed display (approx units/frame)
+        try { document.getElementById('speed').textContent = (Math.hypot(carState.velocity.x, carState.velocity.z) * frameScale).toFixed(2); } catch (e) {}
+        checkWaypointCollision();
+    }
+
+    function checkWaypointCollision() {
+        const cur = waypoints[currentWaypoint];
+        const dist = Math.hypot(carState.position.x - cur.x, carState.position.z - cur.z);
+        if (dist < 3) {
+            if (currentWaypoint < waypoints.length - 1) { currentWaypoint++; createTargetMarker(); }
+            else { targetReached = true; endGame(true); }
+        }
+    }
+
+    function updateCamera() {
+        const distance = 10, height = 5;
+        const cameraX = carState.position.x - Math.sin(carState.rotation) * distance;
+        const cameraZ = carState.position.z - Math.cos(carState.rotation) * distance;
+        camera.position.x += (cameraX - camera.position.x) * 0.1;
+        camera.position.y += (carState.position.y + height - camera.position.y) * 0.1;
+        camera.position.z += (cameraZ - camera.position.z) * 0.1;
+        camera.lookAt(carState.position.x, carState.position.y + 1, carState.position.z);
+    }
+
+    function endGame(won) {
+        gameActive = false; const messageEl = document.getElementById('gameMessage'); messageEl.style.display = 'block';
+        if (won) { messageEl.textContent = '🎉 נצחת! 🎉\nהגעת ליעד בזמן!'; messageEl.className = 'win'; }
+        else { messageEl.textContent = '❌ הפסדת ❌\nלא הגעת בזמן!'; messageEl.className = 'lose'; }
+        setTimeout(()=>location.reload(), 3000);
+    }
+
+    function onWindowResize() { camera.aspect = window.innerWidth / window.innerHeight; camera.updateProjectionMatrix(); renderer.setSize(window.innerWidth, window.innerHeight); }
+
+    function animate() {
+        requestAnimationFrame(animate);
+        const delta = clock ? clock.getDelta() : (1/60);
+        if (gameActive && gameStarted) updateCar(delta);
+        updateCamera();
+        renderer.render(scene, camera);
+    }
+
+    init(); animate();
+    </script>
+</body>
+</html>
